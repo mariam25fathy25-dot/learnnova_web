@@ -1,0 +1,188 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Pillar 0: Default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // -----------------------------------------------------------------------
+    // Global Hardened Helpers
+    // -----------------------------------------------------------------------
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(userId) {
+      return isVerifiedUser() && request.auth.uid == userId;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidTheme(theme) {
+      return theme is string && (theme == 'light' || theme == 'dark');
+    }
+
+    function isValidLessonList(list) {
+      return list is list
+        && list.size() <= 25
+        && (list.size() == 0 || (list[0] is string && list[0].size() >= 1 && list[0].size() <= 64));
+    }
+
+    // -----------------------------------------------------------------------
+    // Entity Validation Blueprints
+    // -----------------------------------------------------------------------
+    function isValidUserProfile(data, userId) {
+      return data.keys().hasAll(['uid', 'fullName', 'email', 'roleTitle', 'preferredTheme', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'fullName', 'email', 'roleTitle', 'preferredTheme', 'createdAt', 'updatedAt'])
+        && data.uid is string && data.uid == request.auth.uid && data.uid == userId && isValidId(data.uid)
+        && data.fullName is string && data.fullName.size() >= 2 && data.fullName.size() <= 120
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 254
+        && data.roleTitle is string && data.roleTitle.size() >= 1 && data.roleTitle.size() <= 120
+        && isValidTheme(data.preferredTheme)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidEnrollment(data, userId, courseId) {
+      return data.keys().hasAll(['userId', 'courseId', 'completedLessonIds', 'enrolledAt', 'lastAccessedAt'])
+        && data.keys().hasOnly(['userId', 'courseId', 'completedLessonIds', 'enrolledAt', 'lastAccessedAt'])
+        && data.userId is string && data.userId == request.auth.uid && data.userId == userId && isValidId(data.userId)
+        && data.courseId is string && data.courseId == courseId && isValidId(data.courseId)
+        && isValidLessonList(data.completedLessonIds)
+        && data.enrolledAt is timestamp
+        && data.lastAccessedAt is timestamp;
+    }
+
+    function isValidBookmark(data, userId, courseId) {
+      return data.keys().hasAll(['userId', 'courseId', 'savedAt'])
+        && data.keys().hasOnly(['userId', 'courseId', 'savedAt'])
+        && data.userId is string && data.userId == request.auth.uid && data.userId == userId && isValidId(data.userId)
+        && data.courseId is string && data.courseId == courseId && isValidId(data.courseId)
+        && data.savedAt is timestamp;
+    }
+
+    function isValidContactInquiry(data) {
+      return data.keys().hasAll(['userId', 'fullName', 'email', 'topic', 'message', 'createdAt'])
+        && data.keys().hasOnly(['userId', 'fullName', 'email', 'topic', 'message', 'createdAt'])
+        && data.userId is string && data.userId == request.auth.uid && isValidId(data.userId)
+        && data.fullName is string && data.fullName.size() >= 2 && data.fullName.size() <= 120
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 254
+        && data.topic is string && data.topic.size() >= 2 && data.topic.size() <= 120
+        && data.message is string && data.message.size() >= 15 && data.message.size() <= 2000
+        && data.createdAt is timestamp;
+    }
+
+    // -----------------------------------------------------------------------
+    // Collection Match Blocks
+    // -----------------------------------------------------------------------
+    match /users/{userId} {
+      // PII strictly restricted to owner; list disabled to prevent scraping
+      allow get: if isValidId(userId) && isOwner(userId);
+      allow list: if false;
+
+      allow create: if isValidId(userId)
+        && isOwner(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isValidId(userId)
+        && isOwner(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          incoming().diff(existing()).affectedKeys().hasOnly(['preferredTheme', 'updatedAt']) ||
+          incoming().diff(existing()).affectedKeys().hasOnly(['fullName', 'roleTitle', 'updatedAt']) ||
+          incoming().diff(existing()).affectedKeys().hasOnly(['fullName', 'email', 'roleTitle', 'preferredTheme', 'updatedAt'])
+        );
+
+      allow delete: if false;
+
+      // Subcollection: Course Enrollments
+      match /enrollments/{courseId} {
+        allow get: if isValidId(userId) && isValidId(courseId) && isOwner(userId);
+        allow list: if isOwner(userId) && existing().userId == request.auth.uid;
+
+        allow create: if isValidId(userId)
+          && isValidId(courseId)
+          && isOwner(userId)
+          && isValidEnrollment(incoming(), userId, courseId)
+          && incoming().enrolledAt == request.time
+          && incoming().lastAccessedAt == request.time
+          && exists(/databases/$(database)/documents/users/$(userId));
+
+        allow update: if isValidId(userId)
+          && isValidId(courseId)
+          && isOwner(userId)
+          && isValidEnrollment(incoming(), userId, courseId)
+          && incoming().userId == existing().userId
+          && incoming().courseId == existing().courseId
+          && incoming().enrolledAt == existing().enrolledAt
+          && incoming().lastAccessedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['completedLessonIds', 'lastAccessedAt'])
+          && exists(/databases/$(database)/documents/users/$(userId));
+
+        allow delete: if isValidId(userId)
+          && isValidId(courseId)
+          && isOwner(userId)
+          && exists(/databases/$(database)/documents/users/$(userId));
+      }
+
+      // Subcollection: Saved Course Bookmarks
+      match /bookmarks/{courseId} {
+        allow get: if isValidId(userId) && isValidId(courseId) && isOwner(userId);
+        allow list: if isOwner(userId) && existing().userId == request.auth.uid;
+
+        allow create: if isValidId(userId)
+          && isValidId(courseId)
+          && isOwner(userId)
+          && isValidBookmark(incoming(), userId, courseId)
+          && incoming().savedAt == request.time
+          && exists(/databases/$(database)/documents/users/$(userId));
+
+        allow update: if false;
+
+        allow delete: if isValidId(userId)
+          && isValidId(courseId)
+          && isOwner(userId)
+          && exists(/databases/$(database)/documents/users/$(userId));
+      }
+    }
+
+    // Collection: Contact Inquiries
+    match /contactInquiries/{inquiryId} {
+      allow get: if isValidId(inquiryId)
+        && isVerifiedUser()
+        && existing().userId == request.auth.uid;
+
+      allow list: if isVerifiedUser()
+        && existing().userId == request.auth.uid;
+
+      allow create: if isValidId(inquiryId)
+        && isVerifiedUser()
+        && isValidContactInquiry(incoming())
+        && incoming().createdAt == request.time;
+
+      allow update: if false;
+      allow delete: if false;
+    }
+  }
+}
